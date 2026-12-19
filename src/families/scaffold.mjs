@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { lstat, realpath, rmdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { captureManifestId } from './glob.mjs';
 import { readProjectFile, writeProjectFiles } from '../project-files.mjs';
 
@@ -105,6 +107,25 @@ export async function planComputedScaffold(root, family, id, planned) {
   return { files, updates: planUpdates, manifestPath: matching[0].path, manualSteps: planned.manualSteps || [] };
 }
 
+/** Directories that do not exist yet, deepest first, so rollback removes only what it created. */
+async function missingParentDirectories(root, files) {
+  const base = await realpath(root);
+  const missing = new Set();
+  for (const file of files) {
+    if (unsafePath(file.path)) throw new KitError('output-unsafe', `Unsafe scaffold path '${file.path}'`);
+    const parts = file.path.split('/').slice(0, -1);
+    for (let index = 1; index <= parts.length; index++) {
+      const relative = parts.slice(0, index).join('/');
+      try { await lstat(join(base, relative)); }
+      catch (error) {
+        if (error.code === 'ENOENT') { missing.add(relative); continue; }
+        throw error;
+      }
+    }
+  }
+  return { base, directories: [...missing].sort((a, b) => b.split('/').length - a.split('/').length) };
+}
+
 /** All-or-nothing: returns the written paths and a rollback that restores updates and deletes creates. */
 export async function applyScaffold(root, plan) {
   // Repeat the full preflight at apply time, then retain rollback preconditions.
@@ -114,12 +135,20 @@ export async function applyScaffold(root, plan) {
   for (const update of plan.updates || []) {
     if (await readProjectFile(root, update.path) !== update.before) throw new KitError('scaffold-stale', `'${update.path}' changed since the scaffold was planned`, { paths: [update.path] });
   }
+  const createdDirectories = await missingParentDirectories(root, plan.files);
   const done = [];
   const rollback = async () => {
     const rollbackErrors = [];
     for (const step of done.reverse()) {
       try { await writeProjectFiles(root, [{ path: step.path, before: step.content, content: step.before }]); }
       catch (error) { rollbackErrors.push({ path: step.path, message: error.message }); }
+    }
+    for (const relative of createdDirectories.directories) {
+      try { await rmdir(join(createdDirectories.base, relative)); }
+      catch (error) {
+        // A user may have filled the directory after it was created; keep it then.
+        if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) rollbackErrors.push({ path: relative, message: error.message });
+      }
     }
     return rollbackErrors;
   };

@@ -4,7 +4,7 @@ All notable user visible changes are recorded here. Releases follow semantic ver
 
 ## Unreleased
 
-- No additional changes recorded.
+- `kit create` rollback removes empty directories it created when generation or reloading fails, deepest first. Pre-existing directories and their contents are kept.
 
 ## 0.8.0 — 2026-10-03
 

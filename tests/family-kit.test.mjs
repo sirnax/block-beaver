@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, symlink, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, stat, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runKit } from '../src/families/kit.mjs';
@@ -120,6 +120,36 @@ test('generation failures roll back created files and never pretend manual steps
   assert.equal(result.error.details.rolledBack,true);
   await assert.rejects(readFile(join(root,'units/new.entry.ts')),{code:'ENOENT'});
   await assert.rejects(readFile(join(root,'source/new.ts')),{code:'ENOENT'});
+  await assert.rejects(stat(join(root,'units')),{code:'ENOENT'});
+  await assert.rejects(stat(join(root,'source')),{code:'ENOENT'});
+});
+
+test('rollback keeps pre-existing directories and their contents', async (t) => {
+  const root = await fixture(t);
+  await mkdir(join(root,'source'));
+  await writeFile(join(root,'source/owner.txt'),'owner');
+  const result = await runKit(root,'create',['sample','new'],options({input:{rationale:'Reason'},planGeneration:async () => ({diagnostics:[{severity:'error',code:'output-collision'}]})}));
+  assert.equal(result.ok,false);
+  assert.equal(result.error.details.rolledBack,true);
+  assert.equal(await readFile(join(root,'source/owner.txt'),'utf8'),'owner');
+  assert.equal((await stat(join(root,'source'))).isDirectory(),true);
+  await assert.rejects(readFile(join(root,'source/new.ts')),{code:'ENOENT'});
+  await assert.rejects(stat(join(root,'units')),{code:'ENOENT'});
+});
+
+test('rollback removes nested directories it created, deepest first', async (t) => {
+  const root = await fixture(t);
+  const nestedFamily = {...family,scaffold:{files:[...family.scaffold.files,{path:'deep/one/two/{{camelId}}.ts',template:'// {{pascalId}}\n'}]}};
+  const opts = {...options({input:{rationale:'Reason'},planGeneration:async () => ({diagnostics:[{severity:'error',code:'output-collision'}]})}),loadFamilies:async ({paths = []}) => {
+    const copied = structuredClone(load);
+    copied.families = [nestedFamily];
+    for (const path of paths.filter((path) => /^units\/.*\.entry\.ts$/.test(path) && path !== 'units/existing.entry.ts')) copied.manifests.push({family:'sample',id:path.slice('units/'.length,-'.entry.ts'.length),path,value:value('new')});
+    return copied;
+  }};
+  const result = await runKit(root,'create',['sample','new'],opts);
+  assert.equal(result.ok,false);
+  assert.equal(result.error.details.rolledBack,true);
+  await assert.rejects(stat(join(root,'deep')),{code:'ENOENT'});
 });
 
 test('real loader validates proposed scaffolds in dry-run and generators see family blocks', async (t) => {
